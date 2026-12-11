@@ -5,6 +5,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const MOSCOW = [55.7558, 37.6173], RADIUS_M = 100;
 const COLORS = {'экология':'#12A37F','помощь животным':'#E5822B','IT-волонтерство':'#2F45FF','помощь пожилым':'#8B5CF6','мероприятия':'#D6409F','образование':'#0EA5C6'};
 const T0 = Date.now();
+const lonlat = ([lat, lng]) => ol.proj.fromLonLat([lng, lat]);  // [широта, долгота] → координаты карты
 
 /* ---------- сохранение ---------- */
 const DEF = {status: {}, hours: 0, done: [], uni: 'hse'};
@@ -39,7 +40,7 @@ function render() {
   $('#nav').innerHTML = [['map', 'Карта', '<path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2ZM9 4v14M15 6v14"/>'], ['progress', 'Баллы', '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>']]
     .map(([id, l, ic]) => `<button data-tab="${id}" ${S.tab === id ? 'aria-current="page"' : ''}><svg viewBox="0 0 24 24">${ic}</svg><span>${l}</span></button>`).join('');
   document.querySelectorAll('#nav button').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; render(); });
-  if (S.map) { S.map.remove(); S.map = null; S.markers = {}; S.meDot = null; }
+  if (S.map) { S.map.setTarget(null); S.map = null; S.src = null; }
   S.tab === 'map' ? viewMap($('#view')) : viewProgress($('#view'));
 }
 
@@ -53,9 +54,14 @@ function viewMap(v) {
       <div class="panel-meta"><span id="count"></span><label>Радиус <select id="radius">${[['2','2 км'],['5','5 км'],['10','10 км'],['30','30 км'],['','любой']].map(([x, l]) => `<option value="${x}" ${S.radius === x ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
     </div><div class="list" id="list"></div></section>
     <div class="mapwrap"><div id="map" role="application" aria-label="Карта задач"></div><div class="hint-bar" id="hint"></div><button class="btn sm locate" id="locate">Где я?</button></div></div>`;
-  S.map = L.map('map', {zoomControl: false}).setView(S.origin || MOSCOW, 11);
-  L.control.zoom({position: 'bottomright'}).addTo(S.map);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(S.map);
+  S.src = new ol.source.Vector();
+  S.map = new ol.Map({
+    target: 'map',
+    layers: [new ol.layer.Tile({source: new ol.source.OSM()}), new ol.layer.Vector({source: S.src})],
+    view: new ol.View({center: lonlat(S.origin || MOSCOW), zoom: 11, maxZoom: 18}),
+    controls: [new ol.control.Zoom(), new ol.control.Attribution({collapsible: false})]});
+  S.map.on('singleclick', e => { const f = S.map.forEachFeatureAtPixel(e.pixel, x => x); if (f && f.get('id')) pick(f.get('id')); });
+  S.map.on('pointermove', e => { S.map.getTargetElement().style.cursor = S.map.hasFeatureAtPixel(e.pixel) ? 'pointer' : ''; });
   $('#f-tags').onclick = e => { const b = e.target.closest('button'); if (!b) return; S.tag = S.tag === b.dataset.tag ? '' : b.dataset.tag; chips(); draw(); };
   $('#f-dur').onclick = e => { const b = e.target.closest('button'); if (!b) return; S.maxH = b.dataset.d; chips(); draw(); };
   $('#radius').onchange = e => { S.radius = e.target.value; draw(); };
@@ -70,7 +76,7 @@ function viewMap(v) {
 }
 function locate(quiet) {
   if (!navigator.geolocation) return quiet || toast('Браузер не поддерживает геолокацию.');
-  navigator.geolocation.getCurrentPosition(p => { S.origin = [p.coords.latitude, p.coords.longitude]; if (S.map) { S.map.setView(S.origin, 13); draw(); } },
+  navigator.geolocation.getCurrentPosition(p => { S.origin = [p.coords.latitude, p.coords.longitude]; if (S.map) { S.map.getView().animate({center: lonlat(S.origin), zoom: 13, duration: 400}); draw(); } },
     () => quiet || toast('Нет доступа к геолокации. Показываем задачи рядом с центром Москвы.'), {enableHighAccuracy: true, timeout: 8000});
 }
 function visible() {
@@ -81,12 +87,17 @@ function visible() {
 function draw() {
   if (!S.map) return;
   const list = visible();
-  Object.values(S.markers).forEach(m => m.remove()); S.markers = {};
+  S.src.clear();
+  const dot = (fill, r, label) => new ol.style.Style({
+    image: new ol.style.Circle({radius: r, fill: new ol.style.Fill({color: fill}), stroke: new ol.style.Stroke({color: '#fff', width: 3})}),
+    text: label ? new ol.style.Text({text: label, font: '700 14px Onest, sans-serif', fill: new ol.style.Fill({color: '#2B1D00'})}) : undefined});
   list.forEach(t => {
-    const icon = L.divIcon({className: '', iconSize: [30, 30], iconAnchor: [15, 30], html: `<div class="pin ${hot(t) ? 'hot' : ''} ${S.selected === t.id ? 'sel' : ''}" style="--c:${COLORS[t.tags[0]]}"></div>`});
-    S.markers[t.id] = L.marker([t.lat, t.lng], {icon, title: t.title, keyboard: false}).addTo(S.map).on('click', () => pick(t.id));
+    const isHot = hot(t), sel = S.selected === t.id;
+    const f = new ol.Feature({geometry: new ol.geom.Point(lonlat([t.lat, t.lng])), id: t.id});
+    f.setStyle(dot(isHot ? '#FFB21A' : COLORS[t.tags[0]], sel ? 15 : isHot ? 13 : 10, isHot ? '!' : ''));
+    S.src.addFeature(f);
   });
-  if (S.origin) { S.meDot?.remove(); S.meDot = L.marker(S.origin, {icon: L.divIcon({className: '', html: '<div class="me-dot"></div>', iconSize: [16, 16]}), interactive: false}).addTo(S.map); }
+  if (S.origin) { const me = new ol.Feature({geometry: new ol.geom.Point(lonlat(S.origin))}); me.setStyle(dot('#2F45FF', 8)); S.src.addFeature(me); }
   $('#hint').textContent = S.origin ? 'Задачи отсортированы по расстоянию от вас.' : 'Геопозиция не определена — считаем от центра Москвы. Нажмите «Где я?».';
   $('#count').textContent = list.length ? `Найдено задач: ${list.length}` : '';
   const el = $('#list');
@@ -98,7 +109,7 @@ function draw() {
     : '<div class="empty">В этом радиусе нет задач с такими фильтрами.<br>Увеличьте радиус или сбросьте фильтры.</div>';
   el.onclick = e => { const b = e.target.closest('.task'); if (b) pick(b.dataset.id); };
 }
-function pick(id) { S.selected = id; const t = TASKS.find(x => x.id === id); S.map.flyTo([t.lat, t.lng], Math.max(S.map.getZoom(), 14), {duration: .6}); draw(); openTask(t); }
+function pick(id) { S.selected = id; const t = TASKS.find(x => x.id === id); S.map.getView().animate({center: lonlat([t.lat, t.lng]), zoom: Math.max(S.map.getView().getZoom(), 14), duration: 500}); draw(); openTask(t); }
 
 /* ---------- карточка задачи ---------- */
 function openModal(html) {
@@ -159,4 +170,6 @@ function viewProgress(v) {
   $('#reset').onclick = () => { if (confirm('Удалить записи и накопленные часы на этом устройстве?')) { P = {...DEF, status: {}, done: []}; save(); render(); } };
 }
 
-render();
+/* ---------- запуск ---------- */
+if (window.ol) render();
+else $('#view').innerHTML = '<div class="scroll"><div class="wrap"><div class="empty"><h2>Карта не загрузилась</h2><p>Проверьте подключение к интернету и обновите страницу.</p></div></div></div>';
